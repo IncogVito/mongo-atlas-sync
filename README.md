@@ -19,6 +19,9 @@ app ──► local MongoDB (replica set) ──change stream──► mongo-atl
 
 - The resume token is stored in the local database (`_atlas_sync_state`, never synced)
   **after** each event is applied → at-least-once delivery; all writes are idempotent.
+- Events already waiting are drained in batches (up to `BATCH_SIZE`) and sent as ordered
+  bulk writes — a burst of N local writes costs about one round trip to the remote, not N.
+- After a bootstrap the stream starts at the end of the copy (the copy itself is not replayed).
 - A failed write to the remote is retried with backoff **forever** — events are
   never skipped, so the copies cannot silently diverge.
 - Propagated: insert, update, replace, delete, collection create/drop/rename,

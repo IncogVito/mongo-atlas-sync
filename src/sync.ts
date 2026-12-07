@@ -1,5 +1,5 @@
 import { ChangeStream, ChangeStreamDocument, Db, MongoClient, MongoServerError, ResumeToken, Timestamp } from 'mongodb'
-import { applyChange } from './applyChange'
+import { applyBatch } from './applyChange'
 import { config } from './config'
 import { bootstrapFromRemote, isEmpty, pushLocalToRemote } from './fullCopy'
 import { createLogger } from './logger'
@@ -61,14 +61,18 @@ export class Sync {
 
   /** No usable resume point: bring both sides in line, then remember where to start streaming. */
   private async initialCopy(): Promise<void> {
-    // Captured BEFORE copying, so no local write made during the copy is missed.
-    const startAt = await this.currentClusterTime()
+    let startAt: Timestamp
 
     if (await isEmpty(this.local)) {
       log.info('Local database is empty → bootstrap from remote')
       await bootstrapFromRemote(this.local, this.remote)
+      // Captured AFTER the copy: the copy's own inserts must not be replayed to the remote.
+      // (Nobody else writes to an empty, not-yet-used local database.)
+      startAt = await this.currentClusterTime()
     } else {
       log.info('Local database has data but no resume point → local wins, reconcile remote')
+      // Captured BEFORE the reconcile, so no local write made meanwhile is missed.
+      startAt = await this.currentClusterTime()
       await pushLocalToRemote(this.local, this.remote)
     }
 
@@ -88,12 +92,23 @@ export class Sync {
     )
     log.info(state?.token ? 'Change stream resumed from saved token' : 'Change stream started from initial copy point')
 
-    for await (const event of this.stream) {
-      await this.applyWithRetry(event)
-      await this.saveState({ token: event._id })
-      this.applied++
+    // Events are drained in batches: whatever is already waiting (up to BATCH_SIZE) goes to the
+    // remote as one ordered bulk write, so a burst of N local writes costs ~1 round trip, not N.
+    while (await this.stream.hasNext()) {
+      const batch: ChangeStreamDocument[] = [await this.stream.next()]
+      while (batch.length < config.batchSize && batch.at(-1)!.operationType !== 'invalidate') {
+        const more = await this.stream.tryNext()
+        if (!more) break
+        batch.push(more)
+      }
+
+      await this.applyWithRetry(batch)
+      await this.saveState({ token: batch.at(-1)!._id })
+      this.applied += batch.length
       this.lastEventAt = new Date()
-      if (event.operationType === 'invalidate') {
+      if (batch.length > 1) log.debug(`Applied batch of ${batch.length} events`)
+
+      if (batch.at(-1)!.operationType === 'invalidate') {
         log.warn('Change stream invalidated — restarting')
         await this.state.deleteOne({ _id: STATE_ID })
         return
@@ -101,17 +116,17 @@ export class Sync {
     }
   }
 
-  /** Retries forever (with backoff): a failed event must never be skipped, or the copies diverge. */
-  private async applyWithRetry(event: ChangeStreamDocument): Promise<void> {
+  /** Retries forever (with backoff): events must never be skipped, or the copies diverge. */
+  private async applyWithRetry(batch: ChangeStreamDocument[]): Promise<void> {
     for (let attempt = 1; ; attempt++) {
       try {
-        await applyChange(event, this.remote)
-        if (attempt > 1) log.info(`Applied ${event.operationType} after ${attempt} attempts`)
+        await applyBatch(batch, this.remote)
+        if (attempt > 1) log.info(`Applied ${batch.length} event(s) after ${attempt} attempts`)
         return
       } catch (err) {
         if (this.stopping) throw err
         const delay = Math.min(1_000 * 2 ** (attempt - 1), MAX_RETRY_DELAY_MS)
-        log.error(`Applying ${event.operationType} to remote failed (attempt ${attempt}), retrying in ${delay}ms`, err)
+        log.error(`Applying ${batch.length} event(s) to remote failed (attempt ${attempt}), retrying in ${delay}ms`, err)
         await sleep(delay)
       }
     }

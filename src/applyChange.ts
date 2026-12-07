@@ -1,7 +1,58 @@
-import { ChangeStreamDocument, Db, Document } from 'mongodb'
+import { AnyBulkWriteOperation, ChangeStreamDocument, Db, Document } from 'mongodb'
 import { createLogger } from './logger'
 
 const log = createLogger('Apply')
+
+type Crud = { coll: string; op: AnyBulkWriteOperation<Document> | null }
+
+/** Document-level events as a bulk write op (null = nothing to do); undefined = not a document event. */
+function toWriteModel(event: ChangeStreamDocument): Crud | undefined {
+  if (!('ns' in event) || !event.ns || !('coll' in event.ns)) return undefined
+  const coll = event.ns.coll
+  switch (event.operationType) {
+    case 'insert':
+    case 'replace':
+      return { coll, op: { replaceOne: { filter: { _id: event.documentKey._id }, replacement: event.fullDocument as Document, upsert: true } } }
+    case 'update':
+      return {
+        coll,
+        op: event.fullDocument
+          ? { replaceOne: { filter: { _id: event.documentKey._id }, replacement: event.fullDocument as Document, upsert: true } }
+          : null, // deleted in the meantime — the delete event follows
+      }
+    case 'delete':
+      return { coll, op: { deleteOne: { filter: { _id: event.documentKey._id } } } }
+    default:
+      return undefined
+  }
+}
+
+/**
+ * Applies a batch of events in order. Consecutive document events on the same
+ * collection are sent as one ordered bulkWrite; anything else (DDL) one by one.
+ */
+export async function applyBatch(events: ChangeStreamDocument[], remote: Db): Promise<void> {
+  let coll: string | undefined
+  let ops: AnyBulkWriteOperation<Document>[] = []
+  const flush = async () => {
+    if (coll && ops.length) await remote.collection(coll).bulkWrite(ops, { ordered: true })
+    coll = undefined
+    ops = []
+  }
+
+  for (const event of events) {
+    const crud = toWriteModel(event)
+    if (crud === undefined) {
+      await flush()
+      await applyChange(event, remote)
+      continue
+    }
+    if (crud.coll !== coll) await flush()
+    coll = crud.coll
+    if (crud.op) ops.push(crud.op)
+  }
+  await flush()
+}
 
 /**
  * Applies one change event to the remote database. Every operation is
