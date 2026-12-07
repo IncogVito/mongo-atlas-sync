@@ -1,13 +1,19 @@
 import { AnyBulkWriteOperation, BSON, Db, Document } from 'mongodb'
-
-const { EJSON } = BSON
 import { config } from './config'
 import { createLogger } from './logger'
 
+const { EJSON } = BSON
 const log = createLogger('FullCopy')
 
+/**
+ * authorizedCollections: users with per-collection privileges (common on Atlas)
+ * are not allowed a database-wide listCollections — this lists the collections
+ * they may access instead.
+ */
 async function collectionNames(db: Db): Promise<string[]> {
-  const cols = await db.listCollections({ type: 'collection' }, { nameOnly: true }).toArray()
+  const cols = await db
+    .listCollections({ type: 'collection' }, { nameOnly: true, authorizedCollections: true })
+    .toArray()
   return cols
     .map(c => c.name)
     .filter(n => n !== config.stateCollection && !n.startsWith('system.'))
